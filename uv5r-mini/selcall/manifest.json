@@ -1,0 +1,11 @@
+{
+  "name": "SELCALL",
+  "title": "Selcall (CODAN)",
+  "version": "2.0",
+  "author": "@ra4pvj",
+  "category": "Digital",
+  "description": "CODAN selective calling (CCIR 493-4): calls by a 4 or 6 digit ID on the air or out of the speaker for an HF transceiver's microphone, a bell and an answer when you are called. Receives with the chip's own modem (experimental) or the receive-audio wire.",
+  "warning": "Not yet tried on a radio. It transmits: when you call, and by itself to answer a call to your ID (ANSWER in SETUP). First tries into a dummy load.",
+  "source": "selcall.c",
+  "picture": "selcall.png"
+}
