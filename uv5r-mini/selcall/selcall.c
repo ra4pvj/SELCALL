@@ -11,7 +11,7 @@
 #include "driver/bk4819-regs.h"
 #include "platform/jl_sdk/fmrx.h"
 
-#define APP_VERSION "2.0"
+#define APP_VERSION "2.1"
 #define APP_AUTHOR "@ra4pvj"
 #define APP_WARN "Not yet tried on a radio. It transmits: when you call, and by itself to answer a call to your ID (ANSWER in SETUP). First tries into a dummy load."
 
@@ -25,7 +25,7 @@
 #define KEEP_KEY 0x53434C32u             /* "SCL2" */
 enum { RX_CHIP_A, RX_CHIP_B, RX_WIRE };
 enum { ON_AIR, ON_SPEAKER };
-typedef struct { uint32_t me, to; uint8_t six, pre, out, answer, always, rx, pad[2]; } Keep_t;
+typedef struct { uint32_t me, to; uint8_t six, pre, out, answer, always, rx, rev, pad; } Keep_t;   /* rev 0: kept by 2.0 */
 static Keep_t K;
 static const StorageFeature_t *s_store;
 static bool     s_dirty;
@@ -304,13 +304,25 @@ static int32_t  s_acc[4], s_blk[4][8], s_sum[4];
 static uint8_t  s_k, s_b;
 static uint8_t  s_level;                 /* for the screen: how far the two tones are apart, 0 to 10 */
 
+static int      s_lo, s_hi;              /* the wire's swing over a quarter of a second */
+static uint16_t s_swn, s_swing;
+
 static bool wire_sample(int v)
 {
-	int32_t e0, e1;
-	uint32_t top;
+	int32_t a[4], e0, e1;
+	uint32_t top = 0;
+	unsigned sh = 0;
 
+	if (!s_swn || v < s_lo)
+		s_lo = v;
+	if (!s_swn || v > s_hi)
+		s_hi = v;
+	if (++s_swn >= 2000u) {
+		s_swing = (uint16_t)((s_hi - s_lo) / 16);
+		s_swn = 0;
+	}
 	s_dc += (v * 256 - s_dc) / 256;
-	v = (v - s_dc / 256) / 8;
+	v -= s_dc / 256;
 	s_acc[0] += v * (sine(s_ph0) >> 8);
 	s_acc[1] += v * (sine(s_ph0 + 0x40000000u) >> 8);
 	s_acc[2] += v * (sine(s_ph1) >> 8);
@@ -326,10 +338,17 @@ static bool wire_sample(int v)
 		s_acc[i] = 0;
 	}
 	s_b = (uint8_t)((s_b + 1u) & 7u);
-	e0 = s_sum[0] / 512;
-	e0 = e0 * e0 + (s_sum[1] / 512) * (s_sum[1] / 512);
-	e1 = s_sum[2] / 512;
-	e1 = e1 * e1 + (s_sum[3] / 512) * (s_sum[3] / 512);
+	for (unsigned i = 0; i < 4u; i++) {  /* to 14 bits: a weak sound is read as exactly as a loud one */
+		uint32_t m = (uint32_t)(s_sum[i] < 0 ? -s_sum[i] : s_sum[i]);
+		if (m > top)
+			top = m;
+	}
+	while (top >> sh > 16383u)
+		sh++;
+	for (unsigned i = 0; i < 4u; i++)
+		a[i] = s_sum[i] >> sh;
+	e0 = a[0] * a[0] + a[1] * a[1];
+	e1 = a[2] * a[2] + a[3] * a[3];
 	top = (uint32_t)(e0 > e1 ? e0 : e1);
 	if (!(s_nb & 7u))
 		s_level = (uint8_t)((s_level * 7u + (top > 16u ? (uint32_t)(e0 > e1 ? e0 - e1 : e1 - e0) / (top / 10u + 1u) : 0u) + 4u) / 8u);
@@ -455,7 +474,7 @@ static void rx_start(void)
 	memset(s_acc, 0, sizeof s_acc);
 	memset(s_sum, 0, sizeof s_sum);
 	memset(s_blk, 0, sizeof s_blk);
-	s_win = s_wout = 0;
+	s_win = s_wout = s_swn = s_swing = 0;
 	s_wsum = s_dc = 0;
 	if (K.rx == RX_WIRE)
 		s_rx_on = WIRE_Start(tap);
@@ -471,7 +490,7 @@ static uint8_t  s_tx, s_out;             /* what is sent, and where */
 static uint32_t s_bit, s_t0, s_ph, s_until;
 static uint32_t s_answer_at, s_quiet, s_ring_end, s_ring_next, s_talk_end, s_draw_at, s_meter_at;
 static uint8_t  s_note;
-static bool     s_shut, s_redraw, s_have;
+static bool     s_redraw, s_have;
 static Call_t   s_heard;                 /* the last call to this radio; s_other: to somebody else */
 static uint32_t s_heard_at;
 static bool     s_other;
@@ -672,28 +691,36 @@ static void after_tick(uint32_t now)
 	}
 }
 
-/* silent until called: the squelch opens the sound, this takes it off again */
+/* The wire hears the radio chip's audio output, so that is never muted (2.0 did, and heard nothing). REG_47 turns the output on, REG_48's
+ * low 4 bits are its gain. Silent until called: the gain at 0, hardly heard, and the wire still decodes (as the P25 app does it).
+ * Squelch closed: the radio has its amplifier off and mutes the chip too; the chip on again, for calls too weak for the squelch. */
 static void speaker(uint32_t now)
 {
-	uint16_t r;
+	uint16_t r, want = 15;
+	RadioState_t st = RADIO_State();
 
-	if (RADIO_State() == RADIO_TX && s_tx == IDLE)
-		s_talk_end = now + 30000u;       /* PTT */
-	if (RADIO_State() != RADIO_RX_OPEN)
+	if (st == RADIO_TX) {
+		if (s_tx == IDLE)
+			s_talk_end = now + 30000u;   /* PTT */
 		return;
-	if ((int32_t)(s_talk_end - now) > 0)
-		s_talk_end = now + 30000u;
-	r = BK4819_ReadRegister(BK4819_REG_47);
-	if (!K.always && (int32_t)(now - s_talk_end) >= 0) {
-		if ((r >> 8 & 15u) == BK4819_AF_FM) {
-			BK4819_WriteRegister(BK4819_REG_47, (uint16_t)(r & ~0x0F00u));
-			s_shut = true;
-		}
-	} else if (s_shut) {
-		s_shut = false;
-		if ((r >> 8 & 15u) == BK4819_AF_MUTE)
-			BK4819_WriteRegister(BK4819_REG_47, (uint16_t)(r | BK4819_AF_FM << 8));
 	}
+	if (st == RADIO_RX_OPEN) {
+		if ((int32_t)(s_talk_end - now) > 0)
+			s_talk_end = now + 30000u;
+		if (!K.always && (int32_t)(now - s_talk_end) >= 0)
+			want = 0;
+	} else if (K.rx == RX_WIRE) {
+		r = BK4819_ReadRegister(BK4819_REG_47);
+		if (s_ring_end || s_tx != IDLE) {    /* the bell, without the noise */
+			if (r >> 8 & 15u)
+				BK4819_WriteRegister(BK4819_REG_47, (uint16_t)(r & ~0x0F00u));
+		} else if (!(r >> 8 & 15u))
+			BK4819_WriteRegister(BK4819_REG_47, (uint16_t)(r | (gVfo.mod == MOD_USB ? BK4819_AF_BB2 : BK4819_AF_FM) << 8));
+		want = 6;                        /* a key's beep turns the amplifier on */
+	}
+	r = BK4819_ReadRegister(BK4819_REG_48);
+	if ((r & 15u) != want)
+		BK4819_WriteRegister(BK4819_REG_48, (uint16_t)((r & ~15u) | want));
 }
 
 /* ------------------------------------------------------------------------------------------------ keys */
@@ -889,7 +916,7 @@ static void draw_setup(void)
 		Print(i, b, i == s_row ? COLOR_ACCENT : COLOR_TEXT);
 	}
 	if (K.rx == RX_WIRE)
-		Put(b, "NEEDS THE RX WIRE");
+		PutInt(Put(PutInt(Put(b, "WIRE "), 512 + s_dc / 4096), " SWING "), s_swing);
 	else
 		PutInt(Put(PutInt(Put(b, "SYNC "), (int)(s_syncs % 10000u)), " DATA "), (int)(s_words % 10000u));
 	Print(8, b, COLOR_DIM);
@@ -902,7 +929,10 @@ static void meter(void)
 	for (unsigned i = 0; i < 10u; i++)
 		*o++ = i < s_level ? '=' : '.';
 	*o = 0;
-	Put(o, s_lock ? " CALL" : s_seen >= 4u ? " SYNC" : "");
+	if (s_lock || s_seen >= 4u)
+		Put(o, s_lock ? " CALL" : " SYNC");
+	else if (K.rx == RX_WIRE)
+		PutInt(Put(o, " "), s_swing);    /* what the wire brings, of 1023 */
 	Print(9, b, s_lock || s_seen >= 4u ? COLOR_RX : COLOR_DIM);
 }
 
@@ -1000,6 +1030,12 @@ static void enter(void)
 		K.pre = 2;
 		K.answer = 1;
 	}
+	if (!K.rev) {                        /* new, or kept by 2.0: the wire, and the sound on */
+		K.rev = 1;
+		K.rx = RX_WIRE;
+		K.always = 1;
+		s_dirty = true;
+	}
 	APP_OwnSide();
 	s_row = K.me ? 2 : 0;
 	s_say = "";
@@ -1029,7 +1065,7 @@ USER_APP_FULL("SELCALL", enter, key, tick, leave, false, true,
 	"PTT  TALK\n"
 	"CODAN SELCALL\n"
 	"CCIR 493-4\n"
-	"CHIP A, CHIP B: NO\n"
-	"WIRE, EXPERIMENTAL\n"
+	"WIRE: BEST RECEIVER\n"
+	"CHIP A, B: A TRIAL\n"
 	"SPEAKER: HOLD IT TO\n"
 	"THE HF RIG'S MIC", busy);

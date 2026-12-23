@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
+#include <stdlib.h>
 #include "app/userapp.h"
 #include "driver/bk4819.h"
 #include "driver/bk4819-regs.h"
@@ -13,10 +14,10 @@ void ST7735S_PushPixel(uint16_t c) { unsigned x = wx + wpos % ww, y = wy + wpos 
 void ST7735S_End(void) {}
 void ST7735S_FillRect(uint8_t x, uint8_t y, uint8_t w, uint8_t h, uint16_t c) { ST7735S_SetWindow(x, y, w, h); for (unsigned n = (unsigned)w * h; n; n--) ST7735S_PushPixel(c); }
 uint16_t gAppTickMs = 10; uint32_t gAppsUptimeMs = 100000u; Vfo_t gVfo;
-static double now_s; static RadioState_t state; static uint16_t bk[256] = { [0x47] = 0x6042 };
+static double now_s; static RadioState_t state; static uint16_t bk[256] = { [0x47] = 0x6042, [0x48] = 0xB3AF };
 int beeps, news, saves, txs, monitor_used, refuse; static int carrier, open_n, close_n;
 const Vfo_t *APP_Vfo(void) { gVfo.freq = 43350000u; return &gVfo; }
-void APP_OwnSide(void) {} void APP_Notify(void) { news++; } void RADIO_Apply(void) { state = RADIO_RX; bk[0x3F] = 0x0800; }
+void APP_OwnSide(void) {} void APP_Notify(void) { news++; } void RADIO_Apply(void) { state = RADIO_RX; bk[0x3F] = 0x0800; bk[0x48] = 0xB3AF; bk[0x47] &= 0xF0FF; }
 void RADIO_Beep(uint16_t h, uint16_t m) { (void)h; (void)m; beeps++; }
 RadioState_t RADIO_State(void) { return state; } bool RADIO_Carrier(void) { return carrier; }
 /* the transmitted tone: its changes, with the time */
@@ -81,7 +82,7 @@ double step(const double *x, int n, int there)
 		if (state == RADIO_RX) { close_n = 0; if (there && ++open_n >= 3) { state = RADIO_RX_OPEN; bk[0x47] |= 0x100; } else if (!there) open_n = 0; }
 		else if (there) close_n = 0; else if (++close_n >= 15) { state = RADIO_RX; open_n = 0; bk[0x47] &= 0xF0FF; }
 	}
-	for (int i = 0; i < n; i++) { modem(x[i]); if (wtap) { double v = 470 + x[i]; blk[bn++] = (int16_t)(((int)(v < 0 ? 0 : v > 1023 ? 1023 : v) - 512) * 16); if (bn == 32) { bn = 0; wtap(blk, 32); } } }
+	for (int i = 0; i < n; i++) { modem(x[i]); if (wtap) { double v = 470 + ((bk[0x47] >> 8 & 15) ? x[i] * pow(10, -((15 - (bk[0x48] & 15)) * 2) / 20.0) : 0) + (rand() % 100 - 50) * 0.014; blk[bn++] = (int16_t)(((int)(v < 0 ? 0 : v > 1023 ? 1023 : v) - 512) * 16); if (bn == 32) { bn = 0; wtap(blk, 32); } } }
 	if (is_open) { (void)APP_USER.tick(full); full = 0; }
 	now_s = t0 + (n ? n / 24000.0 : now_s - t0 > 0.004 ? now_s - t0 + 0.003 : 0.010);
 	left += (now_s - t0) * 1000; gAppTickMs = (uint16_t)left; left -= gAppTickMs; gAppsUptimeMs += gAppTickMs;
@@ -89,7 +90,7 @@ double step(const double *x, int n, int there)
 	return now_s - t0;
 }
 int tx_on(void) { return state == RADIO_TX; } int busy_tx(void) { return s_tx; }
-int speaker_on(void) { return state == RADIO_RX_OPEN && (bk[0x47] >> 8 & 15) == 1; }
+int speaker_on(void) { return state == RADIO_RX_OPEN && (bk[0x47] >> 8 & 15) == 1 && (bk[0x48] & 15) > 0; }
 const char *said(void) { return s_say; } int have(void) { return s_have ? s_other ? 2 : 1 : 0; } unsigned from(void) { return s_heard.from; } unsigned to(void) { return s_heard.to; }
 const char *text(void) { return s_heard.text; } int ringing(void) { return s_ring_end != 0; } int seen(void) { return s_seen; }
 unsigned me(void) { return K.me; } unsigned dest(void) { return K.to; }
